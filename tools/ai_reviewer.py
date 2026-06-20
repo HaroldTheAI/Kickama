@@ -398,7 +398,7 @@ class SecurityAuditor:
             {
                 "id": "SEC-PATH-TRAVERSAL",
                 "name": "Path Traversal",
-                "severity": ReviewSeverity.HIGH,
+                "severity": ReviewSeverity.ERROR,
                 "pattern": r"(open|read|write|unlink|rmdir|Path::new)\s*\(\s*['\"](\.\./|/etc/|/var/)",
                 "message": "Possible path traversal vulnerability. Validate file paths.",
                 "effort": 20,
@@ -406,7 +406,7 @@ class SecurityAuditor:
             {
                 "id": "SEC-INSECURE-RANDOM",
                 "name": "Insecure Random Number Generator",
-                "severity": ReviewSeverity.HIGH,
+                "severity": ReviewSeverity.ERROR,
                 "pattern": r"(random\.randint|random\.choice|srand|rand\(\)|math\.random)",
                 "message": "Use cryptographically secure random generation for security-sensitive contexts.",
                 "effort": 10,
@@ -414,7 +414,7 @@ class SecurityAuditor:
             {
                 "id": "SEC-INSECURE-COOKIE",
                 "name": "Insecure Cookie Configuration",
-                "severity": ReviewSeverity.HIGH,
+                "severity": ReviewSeverity.ERROR,
                 "pattern": r"cookie\s*[\[=]\s*.*\b(httpOnly|secure|sameSite)\b\s*[=:]\s*(false|False|None)",
                 "message": "Insecure cookie configuration. Set HttpOnly, Secure, and SameSite attributes.",
                 "effort": 10,
@@ -422,7 +422,7 @@ class SecurityAuditor:
             {
                 "id": "SEC-XXE",
                 "name": "XML External Entity (XXE)",
-                "severity": ReviewSeverity.HIGH,
+                "severity": ReviewSeverity.ERROR,
                 "pattern": r"(xml\.etree|xml_parser|parse\(|SAXParser|DocumentBuilder)",
                 "message": "Possible XXE vulnerability. Disable external entity parsing.",
                 "effort": 20,
@@ -718,19 +718,22 @@ class AiCodeReviewer:
 
         # Collect files
         if recursive:
-            files = [f for ext in REVIEW_EXTENSIONS for f in path.rglob(f"*{ext}")]
+            files = [f for ext in sorted(REVIEW_EXTENSIONS) for f in path.rglob(f"*{ext}")]
         else:
-            files = [f for ext in REVIEW_EXTENSIONS for f in path.glob(f"*{ext}")]
+            files = [f for ext in sorted(REVIEW_EXTENSIONS) for f in path.glob(f"*{ext}")]
 
         # Exclude common generated/vendor directories
-        files = [
-            f
-            for f in files
-            if not any(
-                part.startswith(".") or part in ("node_modules", "target", "build", "dist", "__pycache__", "venv", ".venv", ".git", "vendor")
-                for part in f.parts
-            )
-        ]
+        files = sorted(
+            [
+                f
+                for f in files
+                if not any(
+                    part.startswith(".") or part in ("node_modules", "target", "build", "dist", "__pycache__", "venv", ".venv", ".git", "vendor")
+                    for part in f.parts
+                )
+            ],
+            key=lambda f: str(f),
+        )
 
         report.total_files = len(files)
         self.logger.info(f"Found {len(files)} files to review")
@@ -773,13 +776,129 @@ class AiCodeReviewer:
         """Generate a JSON report."""
         data = asdict(report)
         data = json.loads(json.dumps(data, default=str))
-        json_str = json.dumps(data, indent=2, default=str)
+        json_str = json.dumps(data, indent=2, default=str, sort_keys=True)
 
         if output_path:
             output_path.write_text(json_str)
             self.logger.info(f"Report written to {output_path}")
 
         return json_str
+
+    def generate_report_sarif(self, report: ProjectReviewReport, output_path: Optional[Path] = None) -> str:
+        """Generate deterministic SARIF 2.1.0 output for review findings."""
+        severity_to_level = {
+            ReviewSeverity.CRITICAL: "error",
+            ReviewSeverity.ERROR: "error",
+            ReviewSeverity.WARNING: "warning",
+            ReviewSeverity.INFO: "note",
+            ReviewSeverity.SUGGESTION: "note",
+        }
+
+        def rule_id_for(finding: ReviewFinding) -> str:
+            if finding.rules:
+                return str(finding.rules[0])
+            if finding.id:
+                return str(finding.id)
+            return f"{finding.category.value.upper()}-{finding.severity.value.upper()}"
+
+        def rule_name(rule_id: str) -> str:
+            return rule_id.replace("-", " " ).replace("_", " " ).title()
+
+        all_findings = [f for r in report.file_results for f in r.findings]
+        sorted_findings = sorted(
+            all_findings,
+            key=lambda f: (str(f.file_path), int(f.line_number or 1), rule_id_for(f), f.message, f.severity.value),
+        )
+
+        rules = {}
+        results = []
+        for finding in sorted_findings:
+            rule_id = rule_id_for(finding)
+            rules.setdefault(
+                rule_id,
+                {
+                    "id": rule_id,
+                    "name": rule_name(rule_id),
+                    "shortDescription": {"text": rule_name(rule_id)},
+                    "properties": {
+                        "category": finding.category.value,
+                        "severity": finding.severity.value,
+                    },
+                },
+            )
+
+            message = {"text": finding.message}
+            if finding.suggestion:
+                message["markdown"] = f"{finding.message}\n\nSuggestion: {finding.suggestion}"
+
+            result = {
+                "ruleId": rule_id,
+                "level": severity_to_level.get(finding.severity, "note"),
+                "message": message,
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": str(finding.file_path)},
+                            "region": {
+                                "startLine": max(1, int(finding.line_number or 1)),
+                                "startColumn": max(1, int(finding.column or 1)),
+                            },
+                        }
+                    }
+                ],
+                "properties": {
+                    "reviewSeverity": finding.severity.value,
+                    "category": finding.category.value,
+                },
+            }
+            if finding.suggestion:
+                result["fixes"] = [
+                    {
+                        "description": {"text": finding.suggestion},
+                    }
+                ]
+            results.append(result)
+
+        sarif = {
+            "version": "2.1.0",
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "runs": [
+                {
+                    "tool": {
+                        "driver": {
+                            "name": "ai_reviewer",
+                            "informationUri": "https://github.com/lobster-trap/Kickama",
+                            "rules": [rules[k] for k in sorted(rules)],
+                        }
+                    },
+                    "results": results,
+                }
+            ],
+        }
+
+        sarif_str = json.dumps(sarif, indent=2, sort_keys=True) + "\n"
+        if output_path:
+            output_path.write_text(sarif_str)
+            self.logger.info(f"SARIF report written to {output_path}")
+        return sarif_str
+
+
+def report_from_file_result(path: Path, result: FileReviewResult) -> ProjectReviewReport:
+    """Wrap a single-file result in a ProjectReviewReport for shared exporters."""
+    return ProjectReviewReport(
+        timestamp=datetime.now().isoformat(),
+        project_path=str(path),
+        total_files=1,
+        reviewed_files=1,
+        total_findings=len(result.findings),
+        critical_findings=len([f for f in result.findings if f.severity == ReviewSeverity.CRITICAL]),
+        errors=len([f for f in result.findings if f.severity == ReviewSeverity.ERROR]),
+        warnings=len([f for f in result.findings if f.severity == ReviewSeverity.WARNING]),
+        info_findings=len([f for f in result.findings if f.severity == ReviewSeverity.INFO]),
+        suggestions=len([f for f in result.findings if f.severity == ReviewSeverity.SUGGESTION]),
+        file_results=[result],
+        summary=result.summary,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -794,7 +913,8 @@ def create_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--path", type=str, required=True, help="File or directory to review")
     parser.add_argument("--recursive", action="store_true", help="Review directories recursively")
-    parser.add_argument("--output", type=str, default=None, help="Output JSON report path")
+    parser.add_argument("--format", choices=("text", "json", "sarif"), default="text", help="Report format (default: text)")
+    parser.add_argument("--output", type=str, default=None, help="Output report path")
     return parser
 
 
@@ -807,6 +927,17 @@ def main() -> int:
 
     if path.is_file():
         result = reviewer.review_file(path)
+        report = report_from_file_result(path, result)
+        if args.format == "json":
+            rendered = reviewer.generate_report_json(report, Path(args.output) if args.output else None)
+            if not args.output:
+                print(rendered)
+            return 0
+        if args.format == "sarif":
+            rendered = reviewer.generate_report_sarif(report, Path(args.output) if args.output else None)
+            if not args.output:
+                print(rendered, end="")
+            return 0
         print(f"\n{'='*60}")
         print(f"AI Code Review: {path}")
         print(f"{'='*60}")
@@ -837,6 +968,16 @@ def main() -> int:
 
     elif path.is_dir():
         report = reviewer.review_directory(path, args.recursive)
+        if args.format == "json":
+            rendered = reviewer.generate_report_json(report, Path(args.output) if args.output else None)
+            if not args.output:
+                print(rendered)
+            return 0
+        if args.format == "sarif":
+            rendered = reviewer.generate_report_sarif(report, Path(args.output) if args.output else None)
+            if not args.output:
+                print(rendered, end="")
+            return 0
         print(f"\n{'='*60}")
         print(f"AI Project Review: {path}")
         print(f"{'='*60}")
@@ -850,7 +991,8 @@ def main() -> int:
         print()
 
         if args.output:
-            reviewer.generate_report_json(report, Path(args.output))
+            Path(args.output).write_text(report.summary + "\n")
+            logger.info(f"Text report written to {args.output}")
 
     else:
         logger.error(f"Path not found: {path}")

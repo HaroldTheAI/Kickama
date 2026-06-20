@@ -310,3 +310,20 @@ Audit logs are retained for 365 days and include:
 2. Update Kubernetes secret: `kubectl create secret tls tot-tls --cert=new.crt --key=new.key -n tent-production --dry-run=client -o yaml | kubectl apply -f -`
 3. Restart services: `kubectl rollout restart deployment -n tent-production`
 4. Verify new certificate: `openssl s_client -connect api.example.com:443 -servername api.example.com`
+
+## AI Reviewer SARIF Export
+
+`tools/ai_reviewer.py` can emit SARIF 2.1.0 for GitHub code scanning and other static-analysis consumers. Text output remains the default.
+
+```bash
+# Human-readable review
+python3 tools/ai_reviewer.py --path backend/src/main.rs
+
+# JSON report
+python3 tools/ai_reviewer.py --path backend/src --recursive --format json --output review.json
+
+# SARIF report for code-scanning upload or commit diff review
+python3 tools/ai_reviewer.py --path backend/src --recursive --format sarif --output ai-reviewer.sarif
+```
+
+SARIF results include the rule id, mapped SARIF level, file path, line number, message, and suggested fix text when available. Output is sorted by file, line, rule id, message, and severity to keep generated diffs deterministic.
