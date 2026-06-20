@@ -24,6 +24,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -166,10 +167,35 @@ ENV_OVERRIDES: Dict[str, Dict[str, Any]] = {
     },
 }
 
-SENSITIVE_KEYS = [
-    "database.password", "redis.password", "auth.jwt_secret",
-    "auth.jwt_secret", "auth.jwt_secret",
-]
+SENSITIVE_KEY_FRAGMENTS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL")
+REDACTION = "***REDACTED***"
+
+
+def is_sensitive_key(key: str) -> bool:
+    return any(fragment in key.upper() for fragment in SENSITIVE_KEY_FRAGMENTS)
+
+
+def redact_text(text: str) -> str:
+    """Best-effort masking for exception/debug text before it is printed."""
+    redacted = str(text)
+    for fragment in SENSITIVE_KEY_FRAGMENTS:
+        redacted = re.sub(
+            rf"({fragment}[A-Z0-9_.-]*\s*[:=]\s*)([^\s,;]+)",
+            rf"\1{REDACTION}",
+            redacted,
+            flags=re.IGNORECASE,
+        )
+    redacted = re.sub(
+        r"\b[a-z0-9_.-]*(?:token|secret|password|credential|key)[a-z0-9_.-]*\b",
+        REDACTION,
+        redacted,
+        flags=re.IGNORECASE,
+    )
+    return redacted
+
+
+def print_masked_error(message: str, error: Exception) -> None:
+    print(f"ERROR: {redact_text(message)}: {redact_text(str(error))}", file=sys.stderr)
 
 
 def merge_config(base: Dict, override: Dict) -> Dict:
@@ -191,17 +217,14 @@ def generate_config(env: str, overrides: Optional[Dict] = None) -> Dict:
     return config
 
 
-def mask_sensitive(config: Dict, prefix: str = "") -> Dict:
-    masked = {}
-    for key, value in config.items():
-        full_key = f"{prefix}.{key}" if prefix else key
-        if full_key in SENSITIVE_KEYS:
-            masked[key] = "***REDACTED***"
-        elif isinstance(value, dict):
-            masked[key] = mask_sensitive(value, full_key)
-        else:
-            masked[key] = value
-    return masked
+def mask_sensitive(config: Any, key_name: str = "") -> Any:
+    if is_sensitive_key(key_name):
+        return REDACTION
+    if isinstance(config, dict):
+        return {key: mask_sensitive(value, key) for key, value in config.items()}
+    if isinstance(config, list):
+        return [mask_sensitive(item, key_name) for item in config]
+    return config
 
 
 def to_yaml(config: Dict) -> str:
@@ -318,35 +341,40 @@ def parse_args():
 
 def main():
     args = parse_args()
-    config = generate_config(args.env)
 
-    if not args.show_sensitive:
-        display_config = mask_sensitive(config)
-    else:
-        display_config = config
+    try:
+        config = generate_config(args.env)
 
-    format_map = {
-        "yaml": to_yaml,
-        "json": to_json,
-        "toml": to_toml,
-        "dotenv": to_dotenv,
-        "k8s-configmap": to_k8s_configmap,
-    }
+        # Terminal output is preview/log output and is always masked. The
+        # --show-sensitive escape hatch is only honored for file writes.
+        should_mask = not args.show_sensitive or args.stdout or not args.output
+        display_config = mask_sensitive(config) if should_mask else config
 
-    output_fn = format_map.get(args.format)
-    if not output_fn:
-        print(f"Unsupported format: {args.format}")
+        format_map = {
+            "yaml": to_yaml,
+            "json": to_json,
+            "toml": to_toml,
+            "dotenv": to_dotenv,
+            "k8s-configmap": to_k8s_configmap,
+        }
+
+        output_fn = format_map.get(args.format)
+        if not output_fn:
+            print_masked_error("Unsupported format", ValueError(args.format))
+            return 1
+
+        output = output_fn(display_config)
+        if args.stdout or not args.output:
+            print(output)
+        else:
+            with open(args.output, "w") as f:
+                f.write(output)
+            print(f"Configuration written to {args.output}")
+
+        return 0
+    except Exception as exc:
+        print_masked_error("Configuration generation failed", exc)
         return 1
-
-    output = output_fn(display_config)
-    if args.stdout or not args.output:
-        print(output)
-    else:
-        with open(args.output, "w") as f:
-            f.write(output)
-        print(f"Configuration written to {args.output}")
-
-    return 0
 
 
 if __name__ == "__main__":

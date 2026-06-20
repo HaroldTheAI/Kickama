@@ -310,3 +310,25 @@ Audit logs are retained for 365 days and include:
 2. Update Kubernetes secret: `kubectl create secret tls tot-tls --cert=new.crt --key=new.key -n tent-production --dry-run=client -o yaml | kubectl apply -f -`
 3. Restart services: `kubectl rollout restart deployment -n tent-production`
 4. Verify new certificate: `openssl s_client -connect api.example.com:443 -servername api.example.com`
+
+## Config Generator Secret Masking
+
+`tools/config_generator.py` masks secret-looking values before printing generated configuration, previews, or error/debug output. Keys are treated as sensitive when their name contains any of these fragments, regardless of case:
+
+- `TOKEN`
+- `SECRET`
+- `KEY`
+- `PASSWORD`
+- `CREDENTIAL`
+
+Masking is recursive: nested dictionaries, dictionaries inside lists, dotenv output, JSON/YAML/TOML rendering, and flattened Kubernetes ConfigMap keys all use the same `***REDACTED***` placeholder. Non-secret keys such as `database.host` and `app.environment` remain visible so diagnostics stay useful.
+
+Examples:
+
+```bash
+python3 tools/config_generator.py --env production --format json --stdout
+python3 tools/config_generator.py --env production --format dotenv --stdout
+python3 tools/config_generator.py --env production --format k8s-configmap --stdout
+```
+
+If generation fails, exception text is sanitized before it is printed so values attached to secret-looking names are not exposed in terminal logs or build diagnostics.
